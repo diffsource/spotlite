@@ -67,8 +67,8 @@ pub fn apps() -> Vec<(String, String)> {
     out
 }
 
-/// Copies a screen rectangle (physical pixels) as top-down BGRA.
-pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+/// Read top-down BGRA directly while the captured DIB is alive.
+pub fn capture_screen<T>(x: i32, y: i32, w: i32, h: i32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
@@ -81,7 +81,7 @@ pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
             let old = SelectObject(mem, dib.into());
             let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
             let _ = GdiFlush();
-            let v = ok.then(|| std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec());
+            let v = ok.then(|| read(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize)));
             SelectObject(mem, old);
             let _ = DeleteObject(dib.into());
             v

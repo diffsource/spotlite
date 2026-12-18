@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
@@ -14,7 +15,8 @@ pub enum Kind {
 
 pub struct Item {
     pub name: String,
-    pub lower: String,
+    // Lowercase file names can use the original spelling for searches.
+    lower: Option<Box<str>>,
     /// App: AppsFolder parsing name. File/folder: full path.
     pub target: String,
     pub kind: Kind,
@@ -22,7 +24,13 @@ pub struct Item {
 
 impl Item {
     pub fn new(name: String, target: String, kind: Kind) -> Self {
-        Self { lower: name.to_lowercase(), name, target, kind }
+        let lower = if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            None
+        } else {
+            let folded = name.to_lowercase();
+            (folded != name).then(|| folded.into_boxed_str())
+        };
+        Self { lower, name, target, kind }
     }
     pub fn shell_path(&self) -> String {
         match self.kind {
@@ -138,21 +146,16 @@ fn cache_path() -> PathBuf {
 }
 
 /// One `kind<TAB>target<TAB>name` line per item; names may not contain a newline, paths no tab.
-fn encode(items: &[Item]) -> String {
-    let mut out = String::with_capacity(items.len() * 100);
+fn encode(items: &[Item], mut out: impl Write) -> std::io::Result<()> {
     for it in items.iter().filter(|it| !it.name.contains('\n')) {
         let k = match it.kind {
             Kind::App => 'A',
             Kind::Folder => 'D',
             Kind::File => 'F',
         };
-        out.extend([k, '\t']);
-        out.push_str(&it.target);
-        out.push('\t');
-        out.push_str(&it.name);
-        out.push('\n');
+        writeln!(out, "{k}\t{}\t{}", it.target, it.name)?;
     }
-    out
+    out.flush()
 }
 
 fn decode(text: &str) -> Vec<Item> {
@@ -177,7 +180,8 @@ pub fn save_cache(items: &[Item]) {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, encode(items)).is_ok() {
+    let result = std::fs::File::create(&tmp).and_then(|file| encode(items, BufWriter::new(file)));
+    if result.is_ok() {
         let _ = std::fs::rename(&tmp, &p); // never leave a half-written cache behind
     }
 }
@@ -241,17 +245,20 @@ pub fn build(opts: &IndexOptions) -> Vec<Item> {
         })
     });
     drop(tx);
+    items.reserve_exact(count.load(SeqCst).min(MAX_ENTRIES));
     items.extend(rx);
     items
 }
 
-/// Below this a score is a loose subsequence match, only kept for apps (files get too noisy).
-pub const LOOSE: i32 = 300;
-
 /// -1 = no match. Prefix > initials ("vsc") > word start > substring > subsequence; shorter names win ties.
 pub fn score(name: &str, q: &str) -> i32 {
+    score_match(name, q, true)
+}
+
+fn score_match(name: &str, q: &str, allow_loose: bool) -> i32 {
     let len = name.len().min(100) as i32;
-    if let Some(i) = name.find(q) {
+    let position = name.find(q);
+    if let Some(i) = position {
         if i == 0 {
             return 1000 - len;
         }
@@ -266,8 +273,11 @@ pub fn score(name: &str, q: &str) -> i32 {
             return 850 - len;
         }
     }
-    if name.contains(q) {
+    if position.is_some() {
         return 500 - len;
+    }
+    if !allow_loose {
+        return -1;
     }
     let mut qc = q.chars().peekable();
     for c in name.chars() {
@@ -291,8 +301,9 @@ pub fn search_scored(items: &[Item], query: &str, max: usize, usage: &HashMap<St
     }
     let mut heap = BinaryHeap::with_capacity(max + 1); // min-heap of the best `max`
     for (i, it) in items.iter().enumerate() {
-        let mut s = score(&it.lower, &q);
-        if s < 0 || (s < LOOSE && it.kind != Kind::App) {
+        let name = it.lower.as_deref().unwrap_or(&it.name);
+        let mut s = score_match(name, &q, it.kind == Kind::App);
+        if s < 0 {
             continue;
         }
         s += match it.kind {
@@ -430,7 +441,8 @@ mod tests {
         assert!(score("google chrome", "chr") > score("synchronize", "chr"), "word start beats substring");
         assert!(score("visual studio code", "vsc") > score("google chrome", "chr"), "initials rank high");
         assert!(score("synchronize", "chr") > score("secure_channel.rs", "rechner"), "substring beats subsequence");
-        assert!((0..LOOSE).contains(&score("secure_channel.rs", "rechner")), "subsequence is loose");
+        assert!((0..300).contains(&score("secure_channel.rs", "rechner")), "subsequence is loose");
+        assert_eq!(score_match("secure_channel.rs", "rechner", false), -1);
         assert!(score("notepad", "xyz") < 0);
     }
 
@@ -466,7 +478,9 @@ mod tests {
             Item::new("a b.txt".into(), r"C:\x y\a b.txt".into(), Kind::File),
             Item::new("dev".into(), r"C:\dev".into(), Kind::Folder),
         ];
-        let back = decode(&encode(&items));
+        let mut bytes = Vec::new();
+        encode(&items, &mut bytes).unwrap();
+        let back = decode(std::str::from_utf8(&bytes).unwrap());
         assert_eq!(back.len(), 3);
         for (a, b) in items.iter().zip(&back) {
             assert_eq!((&a.name, &a.lower, &a.target, a.kind), (&b.name, &b.lower, &b.target, b.kind));

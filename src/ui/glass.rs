@@ -19,20 +19,25 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub fn capture(x: i32, y: i32, w: i32, h: i32, blur: i32) -> Option<Self> {
-        let full = win::capture_screen(x, y, w, h)?;
         let (sw, sh) = ((w / 2).max(1) as usize, (h / 2).max(1) as usize);
         let mut px = vec![0u8; sw * sh * 4];
-        for yy in 0..sh {
-            for xx in 0..sw {
-                for c in 0..3 {
-                    let at = |dx: usize, dy: usize| full[(((yy * 2 + dy).min(h as usize - 1)) * w as usize + (xx * 2 + dx).min(w as usize - 1)) * 4 + c] as u32;
-                    px[(yy * sw + xx) * 4 + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4) as u8;
+        win::capture_screen(x, y, w, h, |full| {
+            let stride = w as usize * 4;
+            for (y, row) in px.chunks_exact_mut(sw * 4).enumerate() {
+                let top = &full[2 * y * stride..];
+                let bottom = &top[if h > 1 { stride } else { 0 }..];
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let left = x * 8;
+                    let right = left + if w > 1 { 4 } else { 0 };
+                    for c in 0..3 {
+                        let sum = top[left + c] as u16 + top[right + c] as u16
+                            + bottom[left + c] as u16 + bottom[right + c] as u16;
+                        pixel[c] = (sum / 4) as u8;
+                    }
                 }
             }
-        }
-        for _ in 0..2 {
-            box_blur(&mut px, sw, sh, (blur / 2).max(0) as usize); // two box passes ≈ gaussian
-        }
+        })?;
+        box_blur(&mut px, sw, sh, (blur / 2).max(0) as usize, 2);
         Some(Self { x, y, w: sw as i32, h: sh as i32, px })
     }
 
@@ -79,16 +84,17 @@ impl Backdrop {
 }
 
 /// Box blur of the BGR channels, radius `r`, edges clamped: rows, then columns via a transpose.
-fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize, passes: usize) {
     if r == 0 || w == 0 || h == 0 {
         return;
     }
     let mut tmp = vec![0u8; px.len()];
-    blur_rows(px, &mut tmp, w, h, r);
-    let mut t = transpose(&tmp, w, h);
-    blur_rows(&t, &mut tmp, h, w, r);
-    t = transpose(&tmp, h, w);
-    px.copy_from_slice(&t);
+    for _ in 0..passes {
+        blur_rows(px, &mut tmp, w, h, r);
+        transpose(&tmp, px, w, h);
+        blur_rows(px, &mut tmp, h, w, r);
+        transpose(&tmp, px, h, w);
+    }
 }
 
 fn blur_rows(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
@@ -105,14 +111,12 @@ fn blur_rows(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
-fn transpose(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; src.len()];
+fn transpose(src: &[u8], out: &mut [u8], w: usize, h: usize) {
     for y in 0..h {
         for x in 0..w {
             out[(x * h + y) * 4..][..4].copy_from_slice(&src[(y * w + x) * 4..][..4]);
         }
     }
-    out
 }
 
 #[derive(Clone, Copy)]
@@ -150,7 +154,8 @@ pub fn render(bd: &Backdrop, wx: i32, wy: i32, w: i32, h: i32, dpi: u32, style: 
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5 - hx, y as f32 + 0.5 - hy);
             let (qx, qy) = (px.abs() - (hx - radius), py.abs() - (hy - radius));
-            let depth = radius - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0); // 0 at the edge, grows inward
+            // Only the four rounded corners need a Euclidean distance.
+            let depth = if qx > 0.0 && qy > 0.0 { radius - qx.hypot(qy) } else { radius - qx.max(qy) };
             let (sx, sy) = (ox + x as f32 + 0.5, oy + y as f32 + 0.5);
             let across = (x as f32 + 0.5) / w as f32;
             let mut reflection = 0.035 * top_sheen * top_sheen * (1.0 - across * 0.65);
@@ -228,7 +233,7 @@ mod tests {
                 px[(y * w + x) * 4..][..3].copy_from_slice(&[200, 200, 200]);
             }
         }
-        box_blur(&mut px, w, h, 1);
+        box_blur(&mut px, w, h, 1, 1);
         assert_eq!(px[(w + 8) * 4], 200, "flat area unchanged");
         assert_eq!(px[(w + 1) * 4], 0, "flat dark area unchanged");
         let edge = px[(w + 5) * 4];
