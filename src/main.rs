@@ -28,6 +28,13 @@ fn selftest() -> i32 {
     let items = catalog::build(&catalog::IndexOptions::default());
     let apps = items.iter().filter(|i| i.kind == Kind::App).count();
     println!("indexed {} items ({apps} apps) in {} ms", items.len(), t.elapsed().as_millis());
+    catalog::save_cache(&items);
+    let t = std::time::Instant::now();
+    let cached = catalog::read_cache().map_or(0, |c| c.len());
+    println!("cache: {cached} items loaded in {} ms", t.elapsed().as_millis());
+    if let Some((cap, render)) = ui::bench_glass() {
+        println!("liquid glass: snapshot+blur {cap} ms, render {render} ms");
+    }
     let usage = HashMap::new();
     for q in ["rech", "note", "rechner", "einst", "code", "down", "vsc"] {
         let t = std::time::Instant::now();

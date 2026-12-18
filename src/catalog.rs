@@ -61,11 +61,33 @@ pub struct Catalog {
     items: Mutex<Arc<Vec<Item>>>,
     building: AtomicBool,
     built_at: Mutex<Option<Instant>>,
+    /// Set by the folder watcher when a file or folder was added, removed or renamed.
+    dirty: Arc<AtomicBool>,
+    watcher: Mutex<Option<(Vec<PathBuf>, crate::win::Watcher)>>,
 }
 
 impl Catalog {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { items: Mutex::new(Arc::new(Vec::new())), building: AtomicBool::new(false), built_at: Mutex::new(None) })
+        Arc::new(Self {
+            items: Mutex::new(Arc::new(Vec::new())),
+            building: AtomicBool::new(false),
+            built_at: Mutex::new(None),
+            dirty: Arc::new(AtomicBool::new(true)),
+            watcher: Mutex::new(None),
+        })
+    }
+
+    /// Last index from disk, so results are there right after start (a rebuild follows anyway).
+    pub fn load_cache(&self) {
+        if let Some(items) = read_cache() {
+            *self.items.lock().unwrap() = Arc::new(items);
+        }
+    }
+
+    /// Rebuild only if something changed in the watched folders (or an hour passed, for Store apps
+    /// that are not in a watched folder), and not more often than every `min_age`.
+    pub fn needs_rebuild(&self, min_age: Duration) -> bool {
+        self.built_at.lock().unwrap().is_none_or(|t| t.elapsed() > min_age && (self.dirty.load(SeqCst) || t.elapsed() > Duration::from_secs(3600)))
     }
 
     pub fn is_building(&self) -> bool {
@@ -76,23 +98,93 @@ impl Catalog {
         self.items.lock().unwrap().clone()
     }
 
-    pub fn is_stale(&self, max_age: Duration) -> bool {
-        self.built_at.lock().unwrap().is_none_or(|t| t.elapsed() > max_age)
-    }
-
     pub fn rebuild_async(self: &Arc<Self>, opts: IndexOptions, done: impl FnOnce() + Send + 'static) {
         if self.building.swap(true, SeqCst) {
             return;
         }
+        self.dirty.store(false, SeqCst); // changes during the walk set it again
+        let mut watched = user_roots(&opts);
+        watched.extend(start_menus());
+        let mut w = self.watcher.lock().unwrap();
+        if w.as_ref().is_none_or(|(dirs, _)| *dirs != watched) {
+            let dirty = self.dirty.clone();
+            *w = crate::win::watch_dirs(&watched, move || dirty.store(true, SeqCst)).map(|wt| (watched, wt));
+        }
+        drop(w);
         let me = self.clone();
         std::thread::spawn(move || {
+            crate::win::background_thread();
             let items = build(&opts);
+            save_cache(&items);
             *me.items.lock().unwrap() = Arc::new(items);
             *me.built_at.lock().unwrap() = Some(Instant::now());
             me.building.store(false, SeqCst);
             done();
         });
     }
+}
+
+fn start_menus() -> Vec<PathBuf> {
+    ["APPDATA", "ProgramData"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs"))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn cache_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Spotlite").join("index.txt")
+}
+
+/// One `kind<TAB>target<TAB>name` line per item; names may not contain a newline, paths no tab.
+fn encode(items: &[Item]) -> String {
+    let mut out = String::with_capacity(items.len() * 100);
+    for it in items.iter().filter(|it| !it.name.contains('\n')) {
+        let k = match it.kind {
+            Kind::App => 'A',
+            Kind::Folder => 'D',
+            Kind::File => 'F',
+        };
+        out.extend([k, '\t']);
+        out.push_str(&it.target);
+        out.push('\t');
+        out.push_str(&it.name);
+        out.push('\n');
+    }
+    out
+}
+
+fn decode(text: &str) -> Vec<Item> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let kind = match f.next()? {
+                "A" => Kind::App,
+                "D" => Kind::Folder,
+                "F" => Kind::File,
+                _ => return None,
+            };
+            let (target, name) = (f.next()?, f.next()?);
+            Some(Item::new(name.to_string(), target.to_string(), kind))
+        })
+        .collect()
+}
+
+pub fn save_cache(items: &[Item]) {
+    let p = cache_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, encode(items)).is_ok() {
+        let _ = std::fs::rename(&tmp, &p); // never leave a half-written cache behind
+    }
+}
+
+pub fn read_cache() -> Option<Vec<Item>> {
+    let items = decode(&std::fs::read_to_string(cache_path()).ok()?);
+    (!items.is_empty()).then_some(items)
 }
 
 fn user_roots(opts: &IndexOptions) -> Vec<PathBuf> {
@@ -137,6 +229,7 @@ pub fn build(opts: &IndexOptions) -> Vec<Item> {
     wb.build_parallel().run(|| {
         let (tx, count) = (tx.clone(), &count);
         Box::new(move |r| {
+            crate::win::background_thread(); // walker threads: low CPU and I/O priority, games stay smooth
             let Ok(e) = r else { return ignore::WalkState::Continue };
             if count.fetch_add(1, SeqCst) >= MAX_ENTRIES {
                 return ignore::WalkState::Quit;
@@ -187,6 +280,11 @@ pub fn score(name: &str, q: &str) -> i32 {
 
 /// Indices into `items` of the best `max` matches, best first.
 pub fn search(items: &[Item], query: &str, max: usize, usage: &HashMap<String, u32>) -> Vec<usize> {
+    search_scored(items, query, max, usage).into_iter().map(|(i, _)| i).collect()
+}
+
+/// Like `search`, with the ranking score, so other result sources can be merged in.
+pub fn search_scored(items: &[Item], query: &str, max: usize, usage: &HashMap<String, u32>) -> Vec<(usize, i32)> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -212,7 +310,7 @@ pub fn search(items: &[Item], query: &str, max: usize, usage: &HashMap<String, u
     }
     let mut v = heap.into_vec();
     v.sort();
-    v.into_iter().map(|Reverse((_, Reverse(i)))| i).collect()
+    v.into_iter().map(|Reverse((s, Reverse(i)))| (i, s)).collect()
 }
 
 /// Inline calculator: + - * / % and parentheses. None unless the query is clearly math.
@@ -359,6 +457,20 @@ mod tests {
         assert_eq!(hits, ["Notepad", "notes.txt"]);
         let usage = HashMap::from([("notes.txt".to_string(), 10)]);
         assert_eq!(items[search(&items, "note", 1, &usage)[0]].name, "notes.txt", "usage boost beats app bonus");
+    }
+
+    #[test]
+    fn cache_roundtrip() {
+        let items = vec![
+            Item::new("Rechner".into(), "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), Kind::App),
+            Item::new("a b.txt".into(), r"C:\x y\a b.txt".into(), Kind::File),
+            Item::new("dev".into(), r"C:\dev".into(), Kind::Folder),
+        ];
+        let back = decode(&encode(&items));
+        assert_eq!(back.len(), 3);
+        for (a, b) in items.iter().zip(&back) {
+            assert_eq!((&a.name, &a.lower, &a.target, a.kind), (&b.name, &b.lower, &b.target, b.kind));
+        }
     }
 
     #[test]

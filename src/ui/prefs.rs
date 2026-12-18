@@ -177,6 +177,7 @@ fn flag_of(c: &Settings, key: &str) -> bool {
     match key {
         "show_paths" => c.show_paths,
         "calculator" => c.calculator,
+        "suggestions" => c.suggestions,
         "include_hidden" => c.index.include_hidden,
         "respect_gitignore" => c.index.respect_gitignore,
         _ => false,
@@ -638,8 +639,9 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
             u.card(vec![
                 (tr("Web search", "Websuche"), Ctl::Popup("web_search", popup_label("web_search"))),
                 (tr("Calculator", "Taschenrechner"), Ctl::Toggle("calculator", c.calculator)),
+                (tr("Suggestions when empty", "Vorschläge bei leerer Suche"), Ctl::Toggle("suggestions", c.suggestions)),
             ]);
-            u.end(Some(tr("Type a formula like 12*(3+4); Enter copies the result.", "Tippe eine Rechnung wie 12*(3+4); Enter kopiert das Ergebnis.")));
+            u.end(Some(tr("Type a formula like 12*(3+4). Commands: Lock, Sleep, Restart, Shut down, Empty Recycle Bin.", "Rechnen: 12*(3+4). Befehle: Sperren, Energie sparen, Neu starten, Herunterfahren, Papierkorb leeren.")));
             u.card(vec![(tr("Settings file", "Einstellungsdatei"), Ctl::Button(tr("Open in editor", "Im Editor öffnen"), Hit::OpenFile))]);
             u.end(None);
         }
@@ -692,9 +694,9 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
                 (tr("Hidden files", "Versteckte Dateien"), Ctl::Toggle("include_hidden", c.index.include_hidden)),
                 (tr("Respect .gitignore", ".gitignore beachten"), Ctl::Toggle("respect_gitignore", c.index.respect_gitignore)),
                 (tr("Folder depth", "Ordnertiefe"), Ctl::Stepper { key: "max_depth", min: 1, max: 64, step: 1, value: c.index.max_depth as i32, unit: "" }),
-                (tr("Refresh every", "Aktualisieren alle"), Ctl::Stepper { key: "reindex_minutes", min: 1, max: 1440, step: 5, value: c.reindex_minutes as i32, unit: "min" }),
+                (tr("Rescan at most every", "Neu einlesen höchstens alle"), Ctl::Stepper { key: "reindex_minutes", min: 1, max: 1440, step: 5, value: c.reindex_minutes as i32, unit: "min" }),
             ]);
-            u.end(Some(tr("Names separated by ; – e.g. node_modules; target", "Namen mit ; getrennt – z. B. node_modules; target")));
+            u.end(Some(tr("Names separated by ; – e.g. node_modules; target. Rescans only run when something in the folders changed.", "Namen mit ; getrennt – z. B. node_modules; target. Neu eingelesen wird nur, wenn sich in den Ordnern etwas geändert hat.")));
             let status = if m.building { tr("Building index…", "Index wird aufgebaut…") } else { format!("{} {}", fmt_count(m.items, m.de), tr("items indexed", "Einträge im Index")) };
             u.card(vec![(status, Ctl::Button(tr("Rebuild now", "Jetzt neu aufbauen"), Hit::Rebuild))]);
             u.end(None);

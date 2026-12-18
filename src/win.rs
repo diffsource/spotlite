@@ -4,7 +4,8 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -312,6 +313,93 @@ pub fn set_autostart(on: bool) {
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Spotlite"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Spotlite"));
+        }
+    }
+}
+
+/// Lowers CPU and I/O priority of the calling thread (once per thread), for the indexer.
+pub fn background_thread() {
+    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if !DONE.replace(true) {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+}
+
+/// Stops its watcher thread when dropped.
+pub struct Watcher(HANDLE);
+unsafe impl Send for Watcher {}
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetEvent(self.0); // the thread closes the handle
+        }
+    }
+}
+
+/// Calls `on_change` whenever a file or folder is created, deleted or renamed below one of `dirs`.
+/// One thread, no polling: it sleeps in WaitForMultipleObjects.
+pub fn watch_dirs(dirs: &[std::path::PathBuf], on_change: impl Fn() + Send + 'static) -> Option<Watcher> {
+    unsafe {
+        let stop = CreateEventW(None, true, false, None).ok()?;
+        let mut handles = vec![stop.0 as isize];
+        for d in dirs.iter().take(63) {
+            if let Ok(h) = FindFirstChangeNotificationW(&HSTRING::from(d.as_os_str()), true, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME) {
+                handles.push(h.0 as isize);
+            }
+        }
+        std::thread::spawn(move || {
+            let mut hs: Vec<HANDLE> = handles.iter().map(|&h| HANDLE(h as _)).collect();
+            loop {
+                let i = WaitForMultipleObjects(&hs, false, INFINITE).0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if i == 0 {
+                    break;
+                }
+                if i < hs.len() {
+                    on_change();
+                    if FindNextChangeNotification(hs[i]).is_ok() {
+                        continue;
+                    }
+                }
+                // Folder deleted or wait failed: keep waiting for the stop event only.
+                for h in hs.drain(1..) {
+                    let _ = FindCloseChangeNotification(h);
+                }
+            }
+            for h in hs.drain(1..) {
+                let _ = FindCloseChangeNotification(h);
+            }
+            let _ = CloseHandle(hs[0]);
+        });
+        Some(Watcher(stop))
+    }
+}
+
+/// Built-in commands. Callers confirm the destructive ones first.
+pub fn run_command(id: &str) {
+    use std::os::windows::process::CommandExt;
+    let shutdown = |arg: &str| {
+        let _ = std::process::Command::new("shutdown").args([arg, "/t", "0"]).creation_flags(0x0800_0000).spawn(); // CREATE_NO_WINDOW
+    };
+    unsafe {
+        match id {
+            "lock" => {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            }
+            "sleep" => {
+                let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+            }
+            "signout" => {
+                use windows::Win32::System::Shutdown::*;
+                let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
+            }
+            "restart" => shutdown("/r"),
+            "shutdown" => shutdown("/s"),
+            "emptybin" => {
+                let _ = SHEmptyRecycleBinW(None, None, 0); // Windows shows its own confirmation
+            }
+            _ => {}
         }
     }
 }

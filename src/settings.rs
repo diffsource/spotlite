@@ -25,6 +25,7 @@ pub struct Settings {
     pub show_paths: bool,
     pub web_search: String,
     pub calculator: bool,
+    pub suggestions: bool,
     pub language: String,
     pub reindex_minutes: u64,
     pub index: IndexOptions,
@@ -49,6 +50,7 @@ impl Default for Settings {
             show_paths: true,
             web_search: "google".into(),
             calculator: true,
+            suggestions: true,
             language: "auto".into(),
             reindex_minutes: 5,
             index: IndexOptions::default(),
@@ -94,6 +96,8 @@ show_paths = true
 web_search = google
 # Taschenrechner im Suchfeld (2+3*4)
 calculator = true
+# Bei leerer Suche die meistgenutzten Einträge zeigen
+suggestions = true
 # Sprache: auto, de, en
 language = auto
 
@@ -108,7 +112,7 @@ include_hidden = false
 respect_gitignore = true
 # Maximale Ordnertiefe
 max_depth = 12
-# Index spätestens nach so vielen Minuten neu aufbauen
+# Index frühestens nach so vielen Minuten neu aufbauen, und nur wenn sich in den Ordnern etwas geändert hat
 reindex_minutes = 5
 ";
 
@@ -156,6 +160,7 @@ pub fn parse(text: &str) -> Settings {
             "glass_opacity" => num(v, 0, 100, &mut s.glass_opacity),
             "show_paths" => flag(v, &mut s.show_paths),
             "calculator" => flag(v, &mut s.calculator),
+            "suggestions" => flag(v, &mut s.suggestions),
             "include_hidden" => flag(v, &mut s.index.include_hidden),
             "respect_gitignore" => flag(v, &mut s.index.respect_gitignore),
             "opacity" => num(v, 0, 100, &mut s.opacity),

@@ -37,6 +37,11 @@ egui was dropped: any GPU (OpenGL) context makes the Intel driver load its shade
   German/English UI (auto from Windows language).
 - **Search field**: own control (a Win32 EDIT can't sit on the blur): selection, Ctrl+arrows/Backspace/Delete,
   Ctrl+A/C/X/V, click to place caret, accent-colored blinking caret.
+- **Index upkeep**: cached in `%LOCALAPPDATA%\Spotlite\index.txt` (loads in ~25 ms vs ~1.2 s walk), folders
+  watched with `FindFirstChangeNotification`; a rebuild only runs when something changed (or hourly, for
+  Store apps), on background-priority threads.
+- **Empty query**: most-used items (`suggestions`).
+- **Commands**: Lock, Sleep, Sign out, Restart, Shut down (Enter twice), Empty Recycle Bin, Spotlite Settings.
 - **Extras**: calculator (`2+3*4`, Enter copies), web search (Google, DuckDuckGo, Bing, Ecosia, Startpage
   or any `https://...{q}` URL).
 
@@ -74,7 +79,7 @@ Stop the running app before `cargo build` (the exe is locked while it runs). Cop
 stable before ticking "Start with Windows" — it registers the exe's current path.
 
 ## Roadmap
-1. Live index: `ReadDirectoryChangesW` on the roots instead of periodic rebuilds; persist index for instant cold start.
+1. Incremental index updates from `ReadDirectoryChangesW` events instead of a full rebuild on change.
 2. Content search: query the Windows Search index (`SystemIndex`) for text inside documents.
 3. Quick Look: `Space` opens a preview pane via shell preview handlers.
 4. IME composition inline (today: floating IME window).

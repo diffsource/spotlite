@@ -8,6 +8,7 @@ pub struct Backdrop {
     /// Screen position of the snapshot's top-left pixel.
     pub x: i32,
     pub y: i32,
+    /// Stored at half resolution: it is blurred anyway, and blurring a quarter of the pixels is 4× faster.
     w: i32,
     h: i32,
     px: Vec<u8>,
@@ -15,18 +16,32 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub fn capture(x: i32, y: i32, w: i32, h: i32, blur: i32) -> Option<Self> {
-        let mut px = win::capture_screen(x, y, w, h)?;
-        for _ in 0..2 {
-            box_blur(&mut px, w as usize, h as usize, blur.max(0) as usize); // two box passes ≈ gaussian
+        let full = win::capture_screen(x, y, w, h)?;
+        let (sw, sh) = ((w / 2).max(1) as usize, (h / 2).max(1) as usize);
+        let mut px = vec![0u8; sw * sh * 4];
+        for yy in 0..sh {
+            for xx in 0..sw {
+                for c in 0..3 {
+                    let at = |dx: usize, dy: usize| full[(((yy * 2 + dy).min(h as usize - 1)) * w as usize + (xx * 2 + dx).min(w as usize - 1)) * 4 + c] as u32;
+                    px[(yy * sw + xx) * 4 + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4) as u8;
+                }
+            }
         }
-        Some(Self { x, y, w, h, px })
+        for _ in 0..2 {
+            box_blur(&mut px, sw, sh, (blur / 2).max(0) as usize); // two box passes ≈ gaussian
+        }
+        Some(Self { x, y, w: sw as i32, h: sh as i32, px })
+    }
+
+    fn idx(&self, x: i32, y: i32) -> usize {
+        ((y.clamp(0, self.h - 1) * self.w + x.clamp(0, self.w - 1)) * 4) as usize
     }
 
     /// Average brightness (0..1) of the area a window at offset (x, y) of size w × h would cover.
     fn luma(&self, x: i32, y: i32, w: i32, h: i32) -> f32 {
         let (mut sum, mut n) = (0f32, 0f32);
-        for yy in (y..y + h).step_by(8) {
-            for xx in (x..x + w).step_by(8) {
+        for yy in (y / 2..(y + h) / 2).step_by(4) {
+            for xx in (x / 2..(x + w) / 2).step_by(4) {
                 let i = self.idx(xx, yy);
                 sum += 0.114 * self.px[i] as f32 + 0.587 * self.px[i + 1] as f32 + 0.299 * self.px[i + 2] as f32;
                 n += 1.0;
@@ -35,13 +50,24 @@ impl Backdrop {
         sum / n.max(1.0) / 255.0
     }
 
-    fn idx(&self, x: i32, y: i32) -> usize {
-        ((y.clamp(0, self.h - 1) * self.w + x.clamp(0, self.w - 1)) * 4) as usize
+    /// Bilinear sample of all three channels at a full-resolution position.
+    fn sample3(&self, x: f32, y: f32) -> [f32; 3] {
+        let (x, y) = (x / 2.0 - 0.5, y / 2.0 - 0.5);
+        let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let corners = [(self.idx(x0, y0), (1.0 - fx) * (1.0 - fy)), (self.idx(x0 + 1, y0), fx * (1.0 - fy)), (self.idx(x0, y0 + 1), (1.0 - fx) * fy), (self.idx(x0 + 1, y0 + 1), fx * fy)];
+        let mut c = [0f32; 3];
+        for (i, wgt) in corners {
+            for (ch, v) in c.iter_mut().enumerate() {
+                *v += self.px[i + ch] as f32 * wgt;
+            }
+        }
+        c
     }
 
-    /// Bilinear sample of one channel at a fractional position.
+    /// Bilinear sample of one channel at a fractional full-resolution position.
     fn sample(&self, x: f32, y: f32, ch: usize) -> f32 {
-        let (x, y) = (x - 0.5, y - 0.5);
+        let (x, y) = (x / 2.0 - 0.5, y / 2.0 - 0.5);
         let (x0, y0) = (x.floor() as i32, y.floor() as i32);
         let (fx, fy) = (x - x0 as f32, y - y0 as f32);
         let p = |x: i32, y: i32| self.px[self.idx(x, y) + ch] as f32;
@@ -49,28 +75,41 @@ impl Backdrop {
     }
 }
 
-/// Box blur of the BGR channels, radius `r`, edges clamped.
+/// Box blur of the BGR channels, radius `r`, edges clamped: rows, then columns via a transpose.
 fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
     if r == 0 || w == 0 || h == 0 {
         return;
     }
     let mut tmp = vec![0u8; px.len()];
-    // One pass blurs `lines` lines of `len` pixels; `at(line, i)` is the byte offset of pixel i.
-    let pass = |src: &[u8], dst: &mut [u8], lines: usize, len: usize, at: &dyn Fn(usize, usize) -> usize| {
-        let n = (2 * r + 1) as u32;
-        for line in 0..lines {
-            for c in 0..3 {
-                let get = |i: isize| src[at(line, i.clamp(0, len as isize - 1) as usize) + c] as u32;
-                let mut sum: u32 = (-(r as isize)..=r as isize).map(get).sum();
-                for i in 0..len {
-                    dst[at(line, i) + c] = (sum / n) as u8;
-                    sum = sum + get(i as isize + r as isize + 1) - get(i as isize - r as isize);
-                }
+    blur_rows(px, &mut tmp, w, h, r);
+    let mut t = transpose(&tmp, w, h);
+    blur_rows(&t, &mut tmp, h, w, r);
+    t = transpose(&tmp, h, w);
+    px.copy_from_slice(&t);
+}
+
+fn blur_rows(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let n = (2 * r + 1) as u32;
+    for (row, out) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)).take(h) {
+        for c in 0..3 {
+            let at = |i: isize| row[i.clamp(0, w as isize - 1) as usize * 4 + c] as u32;
+            let mut sum: u32 = (-(r as isize)..=r as isize).map(at).sum();
+            for i in 0..w {
+                out[i * 4 + c] = (sum / n) as u8;
+                sum = sum + at(i as isize + r as isize + 1) - at(i as isize - r as isize);
             }
         }
-    };
-    pass(px, &mut tmp, h, w, &|y, x| (y * w + x) * 4);
-    pass(&tmp, px, w, h, &|x, y| (y * w + x) * 4);
+    }
+}
+
+fn transpose(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            out[(x * h + y) * 4..][..4].copy_from_slice(&src[(y * w + x) * 4..][..4]);
+        }
+    }
+    out
 }
 
 /// Renders the glass for a window at screen (wx, wy) of size w × h. Opaque BGRA.
@@ -117,8 +156,7 @@ pub fn render(bd: &Backdrop, wx: i32, wy: i32, w: i32, h: i32, dpi: u32, tint: C
                 let on_rim = (1.0 - depth / rim).clamp(0.0, 1.0);
                 white += on_rim * (0.18 + 0.6 * facing.max(0.0) + 0.3 * (-facing).max(0.0)) + 0.12 * k * k * k;
             } else {
-                let i = bd.idx(sx as i32, sy as i32);
-                c = [bd.px[i] as f32, bd.px[i + 1] as f32, bd.px[i + 2] as f32];
+                c = bd.sample3(sx, sy);
             }
             let o = ((y * w + x) * 4) as usize;
             for ch in 0..3 {
@@ -153,7 +191,7 @@ mod tests {
     #[test]
     fn glass_tints_the_middle_and_lights_the_top_rim() {
         let (w, h) = (100, 80); // middle is deeper than the 22 px bezel
-        let bd = Backdrop { x: 0, y: 0, w: w + 20, h: h + 20, px: vec![100; ((w + 20) * (h + 20) * 4) as usize] };
+        let bd = Backdrop { x: 0, y: 0, w: (w + 20) / 2, h: (h + 20) / 2, px: vec![100; ((w + 20) * (h + 20)) as usize] }; // half resolution
         let out = render(&bd, 10, 10, w, h, 96, rgb(0, 0, 0), 50);
         let at = |x: i32, y: i32| out[((y * w + x) * 4) as usize];
         assert_eq!(at(50, 40), 50, "middle: backdrop 100 tinted 50 % toward black");

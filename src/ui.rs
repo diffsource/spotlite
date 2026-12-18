@@ -5,7 +5,7 @@
 mod glass;
 mod prefs;
 
-use crate::catalog::{Catalog, Kind, Usage, calc, search};
+use crate::catalog::{Catalog, Kind, Usage, calc, score, search_scored};
 use crate::input::Input;
 use crate::settings::{self, Settings};
 use crate::win;
@@ -63,6 +63,16 @@ const MATERIALS: [(&str, &str, &str); 4] = [
     ("liquid", "Liquid Glass", "Liquid Glass"),
     ("mica", "Mica", "Mica"),
     ("solid", "Deckend", "Solid"),
+];
+/// Built-in commands: (id, German, English, Fluent glyph, Enter twice to confirm).
+const COMMANDS: [(&str, &str, &str, &str, bool); 7] = [
+    ("lock", "Sperren", "Lock", "\u{E72E}", false),
+    ("sleep", "Energie sparen", "Sleep", "\u{E708}", false),
+    ("signout", "Abmelden", "Sign out", "\u{E748}", true),
+    ("restart", "Neu starten", "Restart", "\u{E777}", true),
+    ("shutdown", "Herunterfahren", "Shut down", "\u{E7E8}", true),
+    ("emptybin", "Papierkorb leeren", "Empty Recycle Bin", "\u{E74D}", false), // Windows asks itself
+    ("settings", "Spotlite-Einstellungen", "Spotlite Settings", "\u{E713}", false),
 ];
 const ENGINES: [(&str, &str, &str); 6] = [
     ("google", "Google", "Google"),
@@ -143,6 +153,8 @@ fn metrics(c: &Settings) -> Metrics {
 enum Action {
     Open { target: String, usage_key: String },
     Copy(String),
+    /// Command id, needs confirmation.
+    Command(&'static str, bool),
 }
 
 struct Row {
@@ -209,6 +221,8 @@ struct State {
     high_surrogate: u16,
     /// Screen snapshot behind the bar while liquid glass is on, and the rendered glass (w, h, pixels).
     backdrop: Option<glass::Backdrop>,
+    /// Row whose command waits for the confirming second Enter.
+    armed: Option<usize>,
     glass_cache: Option<(i32, i32, Vec<u8>)>,
     /// Last mouse position; Windows sends WM_MOUSEMOVE when the window appears under a resting cursor.
     mouse: isize,
@@ -287,7 +301,11 @@ pub fn run(show_now: Option<String>, open_settings: bool) {
                 accent: accent_for(&cfg.accent),
                 blur: false,
                 hotkey: None,
-                catalog: Catalog::new(),
+                catalog: {
+                    let c = Catalog::new();
+                    c.load_cache(); // results right away; the rebuild below refreshes them
+                    c
+                },
                 usage: Usage::load(),
                 rows: Vec::new(),
                 sel: 0,
@@ -302,6 +320,7 @@ pub fn run(show_now: Option<String>, open_settings: bool) {
                 mouse: -1,
                 backdrop: None,
                 glass_cache: None,
+                armed: None,
                 cfg,
             })
         });
@@ -514,7 +533,7 @@ fn show() {
         s.input.select_all(); // keep the last query, selected, like Spotlight
         s.caret_on = true;
         s.mouse = mouse; // hover only selects after the mouse really moves
-        s.catalog.is_stale(Duration::from_secs(s.cfg.reindex_minutes * 60))
+        s.catalog.needs_rebuild(Duration::from_secs(s.cfg.reindex_minutes * 60))
     });
     if stale {
         rebuild();
@@ -529,6 +548,17 @@ fn show() {
         let _ = SetForegroundWindow(hwnd);
         SetTimer(Some(hwnd), TIMER_CARET, GetCaretBlinkTime(), None);
     }
+}
+
+/// `--selftest`: milliseconds for snapshot+blur and for rendering a 680×511 DIP bar at 200 %.
+pub fn bench_glass() -> Option<(u128, u128)> {
+    let t = std::time::Instant::now();
+    let bd = glass::Backdrop::capture(0, 0, 1360 + 128, 1022 + 128, 10)?;
+    let capture = t.elapsed().as_millis();
+    let t = std::time::Instant::now();
+    let px = glass::render(&bd, 64, 64, 1360, 1022, 192, rgb(30, 30, 32), 40);
+    assert_eq!(px.len(), 1360 * 1022 * 4);
+    Some((capture, t.elapsed().as_millis()))
 }
 
 /// Liquid glass: photographs what is behind the (still hidden) bar, at its tallest, plus a margin
@@ -554,6 +584,7 @@ fn capture_backdrop(hwnd: HWND) {
 
 fn hide() {
     with(|s| {
+        s.armed = None;
         s.backdrop = None; // ~10 MB, only needed while visible
         s.glass_cache = None;
     });
@@ -570,6 +601,7 @@ fn refresh() {
         if s.last_query.as_deref() != Some(q.as_str()) {
             s.rows = build_rows(s, q.trim());
             s.sel = 0;
+            s.armed = None;
             s.last_query = Some(q);
         }
         let m = metrics(&s.cfg);
@@ -608,7 +640,49 @@ fn build_rows(s: &mut State, q: &str) -> Vec<Row> {
     }
     let items = s.catalog.snapshot();
     let icon_px = sc(metrics(&s.cfg).icon, s.dpi);
-    for i in search(&items, q, s.cfg.max_results, &s.usage.counts) {
+    let max = s.cfg.max_results;
+    enum Src {
+        Item(usize),
+        Cmd(usize),
+    }
+    let mut hits: Vec<(i32, Src)> = Vec::new();
+    if q.is_empty() {
+        if s.cfg.suggestions {
+            // Like Siri suggestions: what you open most.
+            let mut used: Vec<(u32, usize)> = items.iter().enumerate().filter_map(|(i, it)| Some((*s.usage.counts.get(&it.target)?, i))).collect();
+            used.sort_by_key(|u| std::cmp::Reverse(u.0));
+            hits = used.into_iter().take(max.min(5)).map(|(n, i)| (n as i32, Src::Item(i))).collect();
+        }
+    } else {
+        hits = search_scored(&items, q, max, &s.usage.counts).into_iter().map(|(i, sc)| (sc, Src::Item(i))).collect();
+        let ql = q.to_lowercase();
+        for (ci, c) in COMMANDS.iter().enumerate() {
+            let sc = score(&c.1.to_lowercase(), &ql).max(score(&c.2.to_lowercase(), &ql)); // both languages match
+            if sc >= 500 {
+                let used = s.usage.counts.get(&format!("cmd:{}", c.0)).map_or(0, |&n| (n as i32 * 60).min(600));
+                hits.push((sc + 300 + used, Src::Cmd(ci)));
+            }
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.truncate(max);
+    }
+    for (_, src) in hits {
+        let i = match src {
+            Src::Item(i) => i,
+            Src::Cmd(ci) => {
+                let (id, de, en, glyph, confirm) = COMMANDS[ci];
+                rows.push(Row {
+                    title: if s.de { de } else { en }.into(),
+                    subtitle: String::new(),
+                    kind: s.tr("Command", "Befehl").into(),
+                    icon: None,
+                    glyph,
+                    action: Action::Command(id, confirm),
+                    reveal: None,
+                });
+                continue;
+            }
+        };
         let it = &items[i];
         let target = it.shell_path();
         let icon = icon(&mut s.icons, it.kind, &target, icon_px);
@@ -687,6 +761,7 @@ fn move_sel(delta: i32) {
         if n > 0 {
             s.sel = (s.sel as i32 + delta).rem_euclid(n) as usize;
         }
+        s.armed = None;
     });
     invalidate();
 }
@@ -699,6 +774,12 @@ fn invalidate() {
 
 fn execute(reveal: bool) {
     let Some((action, reveal_path)) = with(|s| s.rows.get(s.sel).map(|r| (r.action.clone(), r.reveal.clone()))) else { return };
+    if let Action::Command(_, true) = action {
+        if with(|s| s.armed.replace(s.sel) != Some(s.sel)) {
+            invalidate(); // first Enter only asks for confirmation
+            return;
+        }
+    }
     hide();
     if reveal {
         if let Some(p) = reveal_path {
@@ -708,6 +789,10 @@ fn execute(reveal: bool) {
     }
     match action {
         Action::Copy(v) => win::copy_text(&v),
+        Action::Command(id, _) => {
+            with(|s| s.usage.bump(&format!("cmd:{id}")));
+            if id == "settings" { prefs::open() } else { win::run_command(id) }
+        }
         Action::Open { target, usage_key } => {
             win::open(&target);
             if !usage_key.is_empty() {
@@ -839,7 +924,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 if let Some(i) = row_at(y_of(lp)) {
-                    if with(|s| std::mem::replace(&mut s.sel, i) != i) {
+                    if with(|s| {
+                        let changed = std::mem::replace(&mut s.sel, i) != i;
+                        if changed {
+                            s.armed = None;
+                        }
+                        changed
+                    }) {
                         invalidate();
                     }
                 }
@@ -1052,12 +1143,13 @@ unsafe fn draw(s: &mut State, dc: HDC, w: i32, h: i32) {
                 None => text(dc, s.fonts.glyph, title_c, row.glyph, RECT { left: ix, top: iy, right: ix + d(32), bottom: iy + isz }, DT_CENTER),
             }
             let (tx, tr) = (r.left + d(56), r.right - d(100));
-            if row.subtitle.is_empty() {
+            let subtitle = if s.armed == Some(i) && selected { s.tr("Press Enter again to confirm", "Zum Bestätigen erneut Enter drücken") } else { row.subtitle.as_str() };
+            if subtitle.is_empty() {
                 text(dc, s.fonts.title, title_c, &row.title, RECT { left: tx, top: r.top, right: tr, bottom: r.bottom }, DT_END_ELLIPSIS);
             } else {
                 let mid = (r.top + r.bottom) / 2 + d(2);
                 text(dc, s.fonts.title, title_c, &row.title, RECT { left: tx, top: r.top + d(2), right: tr, bottom: mid }, DT_END_ELLIPSIS);
-                text(dc, s.fonts.sub, sub_c, &row.subtitle, RECT { left: tx, top: mid - d(1), right: tr, bottom: r.bottom - d(3) }, DT_PATH_ELLIPSIS);
+                text(dc, s.fonts.sub, sub_c, subtitle, RECT { left: tx, top: mid - d(1), right: tr, bottom: r.bottom - d(3) }, DT_PATH_ELLIPSIS);
             }
             text(dc, s.fonts.sub, sub_c, &row.kind, RECT { left: tr, top: r.top, right: r.right - d(12), bottom: r.bottom }, DT_RIGHT);
         }
