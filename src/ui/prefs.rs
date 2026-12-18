@@ -49,6 +49,7 @@ enum Hit {
     RemoveFolder(usize),
     Rebuild,
     OpenFile,
+    Update,
 }
 
 struct Prefs {
@@ -69,6 +70,10 @@ struct Prefs {
 thread_local! {
     static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) };
     static HWND_: Cell<HWND> = Cell::new(HWND::default());
+}
+
+pub fn is_open() -> bool {
+    hwnd().is_some()
 }
 
 fn hwnd() -> Option<HWND> {
@@ -179,6 +184,7 @@ fn flag_of(c: &Settings, key: &str) -> bool {
         "show_paths" => c.show_paths,
         "calculator" => c.calculator,
         "suggestions" => c.suggestions,
+        "auto_update" => c.auto_update,
         "include_hidden" => c.index.include_hidden,
         "respect_gitignore" => c.index.respect_gitignore,
         _ => false,
@@ -650,6 +656,20 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
             u.end(Some(tr("Type a formula like 12*(3+4). Commands: Lock, Sleep, Restart, Shut down, Empty Recycle Bin.", "Rechnen: 12*(3+4). Befehle: Sperren, Energie sparen, Neu starten, Herunterfahren, Papierkorb leeren.")));
             u.card(vec![(tr("Settings file", "Einstellungsdatei"), Ctl::Button(tr("Open in editor", "Im Editor öffnen"), Hit::OpenFile))]);
             u.end(None);
+            use crate::update::{CURRENT, Status};
+            let (label, note) = match crate::update::status() {
+                Status::Idle => (format!("Spotlite {CURRENT}"), None),
+                Status::Checking => (tr("Checking for updates…", "Suche nach Updates…"), None),
+                Status::UpToDate => (format!("Spotlite {CURRENT} – {}", tr("up to date", "aktuell")), None),
+                Status::Downloading(v) => (format!("{} {v}…", tr("Downloading", "Lade")), None),
+                Status::Installed(v) => (format!("{v} {}", tr("installed, restarting…", "installiert, startet neu…")), None),
+                Status::Failed(e) => (tr("Update failed", "Update fehlgeschlagen"), Some(e)),
+            };
+            u.card(vec![
+                (tr("Install updates automatically", "Updates automatisch installieren"), Ctl::Toggle("auto_update", c.auto_update)),
+                (label, Ctl::Button(tr("Check now", "Jetzt suchen"), Hit::Update)),
+            ]);
+            u.end(Some(note.unwrap_or_else(|| tr("Updates come from the GitHub releases of diffsource/spotlite and are checked against GitHub's SHA-256 checksum.", "Updates kommen aus den GitHub-Releases von diffsource/spotlite und werden mit der SHA-256-Prüfsumme von GitHub geprüft."))));
         }
         1 => {
             let liquid = c.material == "liquid";
@@ -894,6 +914,7 @@ fn on_click(hwnd: HWND, x: i32, y: i32) {
         }
         Hit::Rebuild => rebuild(),
         Hit::OpenFile => win::open(&settings::path().to_string_lossy()),
+        Hit::Update => check_for_update(),
     }
     invalidate();
 }

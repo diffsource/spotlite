@@ -9,6 +9,7 @@ One 2 MB exe, about 13 MB of memory while idle, no runtime to install.
 - Six themes, any accent color, and four materials: acrylic, Liquid Glass with lens refraction, Mica, solid.
 - A settings window in macOS style. Everything is also in `%APPDATA%\Spotlite\settings.ini`.
 - German and English UI.
+- Updates itself from this repository's GitHub releases, checked against GitHub's SHA-256 checksum. It checks a minute after start and then daily, and restarts into the new version once the bar is closed. Turn it off with `auto_update = false` or in Settings → General.
 
 ## Build
 

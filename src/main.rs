@@ -4,6 +4,7 @@ mod catalog;
 mod input;
 mod settings;
 mod ui;
+mod update;
 mod win;
 
 use catalog::{Kind, search};
@@ -14,9 +15,29 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest());
     }
-    if !win::single_instance() {
+    if args.iter().any(|a| a == "--update") {
+        // Console test of the full self-update: check, download, verify, swap the exe.
+        match update::run(|v| println!("downloading {v}")) {
+            Ok(Some(v)) => println!("updated to {v}"),
+            Ok(None) => println!("up to date ({})", update::CURRENT),
+            Err(e) => {
+                println!("update failed: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
+    // After a self-update the old process may still be quitting: wait for it up to 10 s.
+    let tries = if args.iter().any(|a| a == "--restarted") { 100 } else { 1 };
+    if !(0..tries).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        win::single_instance()
+    }) {
+        return;
+    }
+    update::clean_up();
     // `--show [query]` opens the bar right away (handy for screenshots / testing).
     let show_now = args.iter().position(|a| a == "--show").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     ui::run(show_now, args.iter().any(|a| a == "--settings"));

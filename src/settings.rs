@@ -26,6 +26,7 @@ pub struct Settings {
     pub web_search: String,
     pub calculator: bool,
     pub suggestions: bool,
+    pub auto_update: bool,
     pub language: String,
     pub reindex_minutes: u64,
     pub index: IndexOptions,
@@ -51,6 +52,7 @@ impl Default for Settings {
             web_search: "google".into(),
             calculator: true,
             suggestions: true,
+            auto_update: true,
             language: "auto".into(),
             reindex_minutes: 5,
             index: IndexOptions::default(),
@@ -98,6 +100,8 @@ web_search = google
 calculator = true
 # Bei leerer Suche die meistgenutzten Einträge zeigen
 suggestions = true
+# Updates von GitHub (diffsource/spotlite) automatisch installieren
+auto_update = true
 # Sprache: auto, de, en
 language = auto
 
@@ -161,6 +165,7 @@ pub fn parse(text: &str) -> Settings {
             "show_paths" => flag(v, &mut s.show_paths),
             "calculator" => flag(v, &mut s.calculator),
             "suggestions" => flag(v, &mut s.suggestions),
+            "auto_update" => flag(v, &mut s.auto_update),
             "include_hidden" => flag(v, &mut s.index.include_hidden),
             "respect_gitignore" => flag(v, &mut s.index.respect_gitignore),
             "opacity" => num(v, 0, 100, &mut s.opacity),

@@ -25,6 +25,7 @@ use windows::core::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_INDEX_READY: u32 = WM_APP + 2;
+const WM_UPDATE: u32 = WM_APP + 3;
 const HOTKEY_ID: i32 = 1;
 const TIMER_CARET: usize = 1;
 
@@ -253,6 +254,17 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 fn main_hwnd() -> HWND {
     HWND(MAIN.load(SeqCst) as _)
 }
+
+/// Runs on the update thread after every status change.
+fn update_changed() {
+    unsafe {
+        let _ = PostMessageW(Some(main_hwnd()), WM_UPDATE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub(crate) fn check_for_update() {
+    crate::update::check_async(update_changed);
+}
 fn sc(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
@@ -327,6 +339,16 @@ pub fn run(show_now: Option<String>, open_settings: bool) {
         rebuild();
         apply();
         tray(NIM_ADD);
+        // Automatic updates: a minute after start, then daily.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            loop {
+                if settings::load().auto_update {
+                    check_for_update();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(24 * 3600));
+            }
+        });
 
         if let Some(q) = show_now {
             with(|s| s.input.insert(&q));
@@ -591,6 +613,9 @@ fn hide() {
     unsafe {
         let _ = KillTimer(Some(main_hwnd()), TIMER_CARET);
         let _ = ShowWindow(main_hwnd(), SW_HIDE);
+        if crate::update::installed() {
+            update_changed(); // restart into the new version now that the bar is closed
+        }
     }
 }
 
@@ -949,6 +974,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 WM_RBUTTONUP => tray_menu(hwnd),
                 _ => {}
             },
+            WM_UPDATE => {
+                prefs::invalidate();
+                // Never restart under the user's typing; hide() comes back here.
+                if crate::update::installed() && !IsWindowVisible(hwnd).as_bool() {
+                    crate::update::restart(prefs::is_open());
+                    tray(NIM_DELETE);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
             WM_INDEX_READY => {
                 prefs::invalidate();
                 if IsWindowVisible(hwnd).as_bool() {

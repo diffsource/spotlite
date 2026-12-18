@@ -19,8 +19,14 @@ pub fn com_init() {
 /// False if another Spotlite is already running.
 pub fn single_instance() -> bool {
     unsafe {
-        let _ = CreateMutexW(None, true, w!("Spotlite.SingleInstance")); // handle lives as long as the process
-        GetLastError() != ERROR_ALREADY_EXISTS
+        let mutex = CreateMutexW(None, true, w!("Spotlite.SingleInstance")); // handle lives as long as the process
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if let Ok(h) = mutex {
+            let _ = CloseHandle(h); // so a retry sees the mutex vanish once the other process quits
+        }
+        false
     }
 }
 

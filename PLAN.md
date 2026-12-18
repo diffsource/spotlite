@@ -41,6 +41,9 @@ egui was dropped: any GPU (OpenGL) context makes the Intel driver load its shade
   watched with `FindFirstChangeNotification`; a rebuild only runs when something changed (or hourly, for
   Store apps), on background-priority threads.
 - **Empty query**: most-used items (`suggestions`).
+- **Self-update** (`src/update.rs`): WinHTTP to the latest GitHub release, SHA-256 digest check, the running
+  exe is renamed to `.old` and replaced; the restart waits for the old process (`--restarted`).
+  `spotlite.exe --update` runs one update from a console.
 - **Commands**: Lock, Sleep, Sign out, Restart, Shut down (Enter twice), Empty Recycle Bin, Spotlite Settings.
 - **Extras**: calculator (`2+3*4`, Enter copies), web search (Google, DuckDuckGo, Bing, Ecosia, Startpage
   or any `https://...{q}` URL).
