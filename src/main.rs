@@ -53,8 +53,10 @@ fn selftest() -> i32 {
     let t = std::time::Instant::now();
     let cached = catalog::read_cache().map_or(0, |c| c.len());
     println!("cache: {cached} items loaded in {} ms", t.elapsed().as_millis());
-    if let Some((cap, render)) = ui::bench_glass() {
-        println!("liquid glass: snapshot+blur {cap} ms, render {render} ms");
+    for (mode, prismatic) in [("liquid glass", false), ("prismatic glass", true)] {
+        if let Some((cap, render)) = ui::bench_glass(prismatic) {
+            println!("{mode}: snapshot+blur {cap} ms, render {render} ms");
+        }
     }
     let usage = HashMap::new();
     for q in ["rech", "note", "rechner", "einst", "code", "down", "vsc"] {

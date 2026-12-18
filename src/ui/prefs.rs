@@ -181,6 +181,7 @@ fn num_of(c: &Settings, key: &str) -> i32 {
 
 fn flag_of(c: &Settings, key: &str) -> bool {
     match key {
+        "glass_prismatic" => c.glass_prismatic,
         "show_paths" => c.show_paths,
         "calculator" => c.calculator,
         "suggestions" => c.suggestions,
@@ -682,9 +683,13 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
                 let (key, value) = if liquid { ("glass_opacity", c.glass_opacity) } else { ("opacity", c.opacity) };
                 rows.push((tr("Tint", "Tönung"), Ctl::Slider { key, min: 0, max: 100, value: value as i32, unit: "%" }));
             }
+            if liquid {
+                rows.push((tr("Prismatic glass", "Prismenglas"), Ctl::Toggle("glass_prismatic", c.glass_prismatic)));
+            }
             rows.push((tr("Corners", "Ecken"), Ctl::Segmented("corners", seg(&CORNERS), c.corners.clone())));
             u.card(rows);
             let note = match c.material.as_str() {
+                "liquid" if c.glass_prismatic => tr("Prismatic glass splits light into color fringes and reflects the backdrop along the edges.", "Prismenglas spaltet das Licht in Farbsäume auf und spiegelt den Hintergrund entlang der Kanten."),
                 "liquid" => tr("Liquid Glass: the background is bent like through a lens at the edges, with a lit rim. Less tint = clearer.", "Liquid Glass: Der Hintergrund wird am Rand wie durch eine Linse gebrochen, mit Glanzkante. Weniger Tönung = klarer."),
                 "mica" => tr("Mica takes its tint from your wallpaper.", "Mica übernimmt die Tönung vom Hintergrundbild."),
                 "solid" => tr("No transparency; fastest on old graphics cards.", "Ohne Transparenz; am schnellsten auf alten Grafikkarten."),

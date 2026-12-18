@@ -573,14 +573,17 @@ fn show() {
 }
 
 /// `--selftest`: milliseconds for snapshot+blur and for rendering a 680×511 DIP bar at 200 %.
-pub fn bench_glass() -> Option<(u128, u128)> {
+pub fn bench_glass(prismatic: bool) -> Option<(u128, u128)> {
+    let blur = if prismatic { glass::PRISMATIC_BLUR_DIP } else { glass::BACKDROP_BLUR_DIP };
     let t = std::time::Instant::now();
-    let bd = glass::Backdrop::capture(0, 0, 1360 + 128, 1022 + 128, 10)?;
+    let bd = glass::Backdrop::capture(0, 0, 1360 + 128, 1022 + 128, sc(blur, 192))?;
     let capture = t.elapsed().as_millis();
     let t = std::time::Instant::now();
-    let px = glass::render(&bd, 64, 64, 1360, 1022, 192, rgb(30, 30, 32), 40);
-    assert_eq!(px.len(), 1360 * 1022 * 4);
-    Some((capture, t.elapsed().as_millis()))
+    let style = glass::Style { tint: rgb(30, 30, 32), opacity: 40, prismatic };
+    let pixels = glass::render(&bd, 64, 64, 1360, 1022, 192, style);
+    let render = t.elapsed().as_millis();
+    assert_eq!(pixels.len(), 1360 * 1022 * 4);
+    Some((capture, render))
 }
 
 /// Liquid glass: photographs what is behind the (still hidden) bar, at its tallest, plus a margin
@@ -594,7 +597,9 @@ fn capture_backdrop(hwnd: HWND) {
         let _ = GetWindowRect(hwnd, &mut r);
         let (tallest, margin, blur) = with(|s| {
             let m = metrics(&s.cfg);
-            (sc(m.list_top + (s.cfg.max_results as i32 + 2) * m.row + 8, s.dpi), sc(32, s.dpi), sc(5, s.dpi))
+            let tallest = sc(m.list_top + (s.cfg.max_results as i32 + 2) * m.row + 8, s.dpi);
+            let blur = if s.cfg.glass_prismatic { glass::PRISMATIC_BLUR_DIP } else { glass::BACKDROP_BLUR_DIP };
+            (tallest, sc(32, s.dpi), sc(blur, s.dpi))
         });
         let bd = glass::Backdrop::capture(r.left - margin, r.top - margin, r.right - r.left + 2 * margin, tallest + 2 * margin, blur);
         with(|s| {
@@ -1061,7 +1066,12 @@ fn buffered(hwnd: HWND, f: impl FnOnce(HDC, *mut u8, i32, i32)) {
 fn paint_glass(s: &mut State, px: &mut [u8], wx: i32, wy: i32, w: i32, h: i32) {
     if s.glass_cache.as_ref().is_none_or(|c| (c.0, c.1) != (w, h)) {
         let Some(bd) = s.backdrop.as_ref() else { return };
-        s.glass_cache = Some((w, h, glass::render(bd, wx, wy, w, h, s.dpi, s.theme.bg, s.cfg.glass_opacity)));
+        let style = glass::Style {
+            tint: s.theme.bg,
+            opacity: s.cfg.glass_opacity,
+            prismatic: s.cfg.glass_prismatic,
+        };
+        s.glass_cache = Some((w, h, glass::render(bd, wx, wy, w, h, s.dpi, style)));
     }
     if let Some((_, _, cached)) = &s.glass_cache {
         px.copy_from_slice(cached);

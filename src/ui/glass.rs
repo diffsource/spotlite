@@ -1,8 +1,11 @@
-//! "Liquid Glass" on the CPU: a snapshot of the screen behind the bar, lightly blurred, bent like a
-//! lens along the edges (red bends a bit more than blue), tinted, and lit along the rim from above.
+//! "Liquid Glass" on the CPU: a lightly blurred screen snapshot seen through a clear center and
+//! a refracting bevel, with directional reflections from the front and back of the rim.
 //! shortcut: the snapshot is taken when the bar opens, so moving content behind it (video) stays
 //! frozen until it is reopened; live would need Windows.Graphics.Capture.
 use super::*;
+
+pub const BACKDROP_BLUR_DIP: i32 = 3;
+pub const PRISMATIC_BLUR_DIP: i32 = 1;
 
 pub struct Backdrop {
     /// Screen position of the snapshot's top-left pixel.
@@ -112,56 +115,100 @@ fn transpose(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub tint: COLORREF,
+    pub opacity: u8,
+    pub prismatic: bool,
+}
+
 /// Renders the glass for a window at screen (wx, wy) of size w × h. Opaque BGRA.
-pub fn render(bd: &Backdrop, wx: i32, wy: i32, w: i32, h: i32, dpi: u32, tint: COLORREF, opacity: u8) -> Vec<u8> {
+pub fn render(bd: &Backdrop, wx: i32, wy: i32, w: i32, h: i32, dpi: u32, style: Style) -> Vec<u8> {
     let d = |v: f32| v * dpi as f32 / 96.0;
-    let (radius, bezel, rim) = (d(8.0), d(22.0), d(1.6)); // radius matches DWM's rounded corners
     let (hx, hy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let radius = d(8.0).min(hx).min(hy); // DWM rounds the window corners.
+    let bezel = d(if style.prismatic { 26.0 } else { 20.0 }).min(hx).min(hy);
+    let max_shift = bezel * 0.9;
+    let dispersion = if style.prismatic { 0.28 } else { 0.04 };
+    let spreads = [1.0 + dispersion, 1.0, 1.0 - dispersion];
+    let rim = d(1.8);
+    let inner_rim = d(3.5);
+    let inner_width = d(2.0);
+    let normal_blend = d(4.0);
     let (ox, oy) = ((wx - bd.x) as f32, (wy - bd.y) as f32);
     // Adaptive like Apple's vibrancy: when the backdrop fights the text color (bright page behind a
     // dark theme, or the reverse), the tint gets stronger.
-    let [tr, tg, tb] = parts(tint);
+    let [tr, tg, tb] = parts(style.tint);
     let tint_luma = (0.299 * tr as f32 + 0.587 * tg as f32 + 0.114 * tb as f32) / 255.0;
     let clash = (bd.luma(ox as i32, oy as i32, w, h) - tint_luma).abs();
-    let a = (opacity as f32 / 100.0).max(clash * 0.8).min(1.0);
+    let a = (style.opacity as f32 / 100.0).max(clash * 0.8).min(1.0);
     let tint = [tb as f32, tg as f32, tr as f32];
     let light = (-0.5f32, -0.866f32); // from above, slightly left
     let mut out = vec![255u8; (w * h * 4).max(0) as usize];
     for y in 0..h {
-        let sheen = (0.07 * (1.0 - y as f32 / (h as f32 * 0.35))).max(0.0);
+        let top_sheen = (1.0 - y as f32 / (h as f32 * 0.35)).max(0.0);
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5 - hx, y as f32 + 0.5 - hy);
             let (qx, qy) = (px.abs() - (hx - radius), py.abs() - (hy - radius));
             let depth = radius - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0); // 0 at the edge, grows inward
             let (sx, sy) = (ox + x as f32 + 0.5, oy + y as f32 + 0.5);
-            let mut c = [0f32; 3];
-            let mut white = sheen;
-            if depth < bezel {
-                // Outward normal of the rounded rectangle.
+            let across = (x as f32 + 0.5) / w as f32;
+            let mut reflection = 0.035 * top_sheen * top_sheen * (1.0 - across * 0.65);
+            let mut reflected = [255.0; 3];
+            let mut transmission = 1.0;
+            let c = if depth < bezel {
+                // Blend normals inside the corners so the lens has no diagonal seams where
+                // the closest edge switches between the horizontal and vertical sides.
+                let blend = (normal_blend - qx.max(qy)).max(0.0);
+                let (qx, qy) = (qx + blend, qy + blend);
                 let (nx, ny) = if qx > 0.0 && qy > 0.0 {
-                    let l = qx.hypot(qy).max(1e-3);
+                    let l = qx.hypot(qy);
                     (qx / l * px.signum(), qy / l * py.signum())
                 } else if qx > qy {
                     (px.signum(), 0.0)
                 } else {
                     (0.0, py.signum())
                 };
-                // Lens: near the edge the glass shows what lies further out, squeezed in.
+                // The bevel transitions smoothly from the flat face to the steep outer edge.
+                // Blue bends slightly more than red, visible only near the rim.
                 let k = 1.0 - depth.max(0.0) / bezel;
-                let shift = bezel * 0.6 * k * k;
-                for (ch, spread) in [(0usize, 0.92f32), (1, 1.0), (2, 1.08)] {
-                    c[ch] = bd.sample(sx + nx * shift * spread, sy + ny * shift * spread, ch);
-                }
+                let shift = max_shift * k * k * (3.0 - 2.0 * k);
+                let (dx, dy) = (nx * shift, ny * shift);
+                let color: [f32; 3] = std::array::from_fn(|ch| {
+                    let spread = spreads[ch];
+                    bd.sample(sx + dx * spread, sy + dy * spread, ch)
+                });
+
+                // Grazing angles reflect more light. The upper-left highlight is backed by a
+                // weaker inner reflection on the opposite side and a darker band beneath it.
                 let facing = nx * light.0 + ny * light.1;
-                let on_rim = (1.0 - depth / rim).clamp(0.0, 1.0);
-                white += on_rim * (0.18 + 0.6 * facing.max(0.0) + 0.3 * (-facing).max(0.0)) + 0.12 * k * k * k;
+                let key = facing.max(0.0) * (1.0 - 0.45 * across);
+                let bounce = (-facing).max(0.0) * (0.35 + 0.65 * across);
+                let grazing = k * k * k * k;
+                let outer = (1.0 - depth / rim).clamp(0.0, 1.0);
+                let inner = (1.0 - (depth - inner_rim).abs() / inner_width).max(0.0);
+                reflection += grazing * (0.035 + 0.14 * key)
+                    + outer * (0.10 + 0.54 * key + 0.12 * bounce)
+                    + inner * inner * 0.19 * bounce;
+                transmission -= 0.30 * k * k * (1.0 - grazing);
+                if style.prismatic {
+                    // The inner glass surface reflects a compressed strip of the nearby desktop.
+                    let rim_reflection = k * k * (0.21 + 0.12 * bounce);
+                    let ray = depth.max(0.0) * 1.2 + d(5.0);
+                    let environment = bd.sample3(sx - nx * ray, sy - ny * ray);
+                    reflection += rim_reflection;
+                    for (target, color) in reflected.iter_mut().zip(environment) {
+                        *target -= (255.0 - color) * rim_reflection / reflection;
+                    }
+                }
+                color
             } else {
-                c = bd.sample3(sx, sy);
-            }
+                bd.sample3(sx, sy)
+            };
             let o = ((y * w + x) * 4) as usize;
             for ch in 0..3 {
-                let v = c[ch] + (tint[ch] - c[ch]) * a;
-                out[o + ch] = (v + (255.0 - v) * white.min(1.0)) as u8;
+                let v = (c[ch] + (tint[ch] - c[ch]) * a) * transmission;
+                out[o + ch] = (v + (reflected[ch] - v) * reflection.min(1.0)) as u8;
             }
         }
     }
@@ -192,13 +239,40 @@ mod tests {
     fn glass_tints_the_middle_and_lights_the_top_rim() {
         let (w, h) = (100, 80); // middle is deeper than the 22 px bezel
         let bd = Backdrop { x: 0, y: 0, w: (w + 20) / 2, h: (h + 20) / 2, px: vec![100; ((w + 20) * (h + 20)) as usize] }; // half resolution
-        let out = render(&bd, 10, 10, w, h, 96, rgb(0, 0, 0), 50);
+        let style = Style { tint: rgb(0, 0, 0), opacity: 50, prismatic: false };
+        let out = render(&bd, 10, 10, w, h, 96, style);
         let at = |x: i32, y: i32| out[((y * w + x) * 4) as usize];
         assert_eq!(at(50, 40), 50, "middle: backdrop 100 tinted 50 % toward black");
         let bright = Backdrop { px: vec![250; bd.px.len()], ..bd };
-        let out2 = render(&bright, 10, 10, w, h, 96, rgb(0, 0, 0), 20);
+        let out2 = render(&bright, 10, 10, w, h, 96, Style { opacity: 20, ..style });
         assert!(out2[((40 * w + 50) * 4) as usize] < 100, "bright backdrop behind dark glass gets a stronger tint");
         assert!(at(50, 0) > at(50, 79), "top rim is lit more than the bottom rim");
         assert!(at(50, 0) > 100, "rim is a highlight");
+    }
+
+    #[test]
+    fn bevel_refracts_blue_farther_than_red() {
+        let mut bd = Backdrop { x: 0, y: 0, w: 80, h: 50, px: vec![255; 80 * 50 * 4] };
+        for row in bd.px.chunks_exact_mut(80 * 4) {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                pixel[..3].fill((x * 3) as u8);
+            }
+        }
+        let style = Style { tint: rgb(120, 120, 120), opacity: 0, prismatic: false };
+        let standard = render(&bd, 30, 10, 100, 80, 96, style);
+        let prismatic = render(&bd, 30, 10, 100, 80, 96, Style { prismatic: true, ..style });
+        let split = |pixels: &[u8], x: usize| {
+            let i = (40 * 100 + x) * 4;
+            i16::from(pixels[i]) - i16::from(pixels[i + 2])
+        };
+
+        // On a grayscale ramp, the wider blue shift samples darker pixels at the
+        // left bevel and brighter pixels at the right bevel.
+        assert!(split(&standard, 3) < 0);
+        assert!(split(&standard, 96) > 0);
+        assert!(split(&prismatic, 3) < split(&standard, 3));
+        assert!(split(&prismatic, 96) > split(&standard, 96));
+        let center = (40 * 100 + 50) * 4;
+        assert_eq!(standard[center..][..4], prismatic[center..][..4]);
     }
 }

@@ -15,6 +15,7 @@ pub struct Settings {
     pub opacity: u8,
     /// Tint opacity for `liquid`, usually much lower than `opacity`.
     pub glass_opacity: u8,
+    pub glass_prismatic: bool,
     pub corners: String,
     pub width: i32,
     pub position: i32,
@@ -41,6 +42,7 @@ impl Default for Settings {
             material: "acrylic".into(),
             opacity: 70,
             glass_opacity: 40,
+            glass_prismatic: false,
             corners: "round".into(),
             width: 680,
             position: 20,
@@ -78,6 +80,8 @@ material = acrylic
 opacity = 70
 # Mindest-Tönung bei liquid; vor hellem/dunklem Hintergrund wird automatisch stärker getönt
 glass_opacity = 40
+# Prismenglas bei liquid: stärkere Lichtbrechung, Farbsäume und Spiegelungen am Rand
+glass_prismatic = false
 # Ecken: round, small, square
 corners = round
 
@@ -162,6 +166,7 @@ pub fn parse(text: &str) -> Settings {
             }
             "blur" => flag(v, &mut legacy_blur), // pre-`material` files
             "glass_opacity" => num(v, 0, 100, &mut s.glass_opacity),
+            "glass_prismatic" => flag(v, &mut s.glass_prismatic),
             "show_paths" => flag(v, &mut s.show_paths),
             "calculator" => flag(v, &mut s.calculator),
             "suggestions" => flag(v, &mut s.suggestions),
@@ -269,6 +274,7 @@ mod tests {
         assert_eq!(s.theme, "nord");
         assert_eq!(s.width, 680, "out-of-range keeps default");
         assert_eq!(s.material, "solid", "old `blur = false` still means opaque");
+        assert!(!s.glass_prismatic, "older settings keep standard glass");
         assert_eq!(parse("blur = false\nmaterial = liquid").material, "liquid", "material wins");
         assert_eq!(s.max_results, 12);
         assert_eq!(s.index.exclude, ["a", "b"]);
@@ -279,6 +285,9 @@ mod tests {
         let t = set_in_text("# theme = x\ntheme = dark\nwidth = 680\n", "theme", "rose");
         assert_eq!(t, "# theme = x\ntheme = rose\nwidth = 680\n");
         assert!(set_in_text("width = 1\n", "blur", "false").ends_with("blur = false\n"));
+        let enabled = set_in_text("material = liquid\n", "glass_prismatic", "true");
+        assert!(parse(&enabled).glass_prismatic);
+        assert!(!parse(&set_in_text(&enabled, "glass_prismatic", "false")).glass_prismatic);
     }
 
     #[test]
