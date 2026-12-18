@@ -1,4 +1,5 @@
 //! Thin Win32 layer: app enumeration, shell icons, launching, window placement, autostart.
+use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -306,21 +307,77 @@ pub fn paste_text() -> Option<String> {
 }
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_SPOTLITE: PCWSTR = w!("Spotlite");
 
-pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Spotlite"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Autostart {
+    Off,
+    Tray,
+    Search,
 }
 
-pub fn set_autostart(on: bool) {
+pub fn autostart() -> Autostart {
+    let mut size = 0;
     unsafe {
-        if on {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Spotlite"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Spotlite"));
+        if !RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_SPOTLITE, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() {
+            return Autostart::Off;
         }
+        let mut command = vec![0u16; (size as usize).div_ceil(2) + 1];
+        size = (command.len() * 2) as u32;
+        if !RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_SPOTLITE, RRF_RT_REG_SZ, None, Some(command.as_mut_ptr().cast()), Some(&mut size)).is_ok() {
+            return Autostart::Off;
+        }
+        autostart_mode(&command)
     }
+}
+
+fn autostart_mode(command: &[u16]) -> Autostart {
+    let command = command.split(|&unit| unit == 0).next().unwrap_or_default();
+    let command = String::from_utf16_lossy(command);
+    if command.trim().is_empty() {
+        Autostart::Off
+    } else if command.trim_end().ends_with(" --show") {
+        Autostart::Search
+    } else {
+        Autostart::Tray
+    }
+}
+
+fn autostart_command(exe: &std::path::Path, mode: Autostart) -> Vec<u16> {
+    let mut command = std::ffi::OsString::from("\"");
+    command.push(exe);
+    command.push("\"");
+    if mode == Autostart::Search {
+        command.push(" --show");
+    }
+    command.encode_wide().chain([0]).collect()
+}
+
+pub fn set_autostart(mode: Autostart) -> std::io::Result<()> {
+    let status = if mode == Autostart::Off {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_SPOTLITE) }
+    } else {
+        let exe = std::env::current_exe()?;
+        let command = autostart_command(&exe, mode);
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_SPOTLITE, REG_SZ.0, Some(command.as_ptr().cast()), (command.len() * 2) as u32) }
+    };
+    if status.is_ok() || (mode == Autostart::Off && status == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status.0 as i32))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn autostart_commands_keep_legacy_tray_mode_and_support_search() {
+    let exe = std::path::Path::new(r"C:\Programme\Spotlite für Windows\Spotlite.exe");
+    let tray = autostart_command(exe, Autostart::Tray);
+    let search = autostart_command(exe, Autostart::Search);
+    assert_eq!(autostart_mode(&tray), Autostart::Tray);
+    assert_eq!(autostart_mode(&search), Autostart::Search);
+    assert_eq!(autostart_mode(&[0]), Autostart::Off);
+    assert_eq!(String::from_utf16_lossy(&search[..search.len() - 1]), format!("\"{}\" --show", exe.display()));
 }
 
 /// Lowers CPU and I/O priority of the calling thread (once per thread), for the indexer.

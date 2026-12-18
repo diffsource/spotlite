@@ -510,7 +510,8 @@ fn tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_POPUP, engines.0 as usize, &label("Websuche", "Web search"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, ID_REBUILD, &label("Index neu aufbauen", "Rebuild index"));
-        let _ = AppendMenuW(m, MF_STRING | check(win::autostart()), ID_AUTO, &label("Mit Windows starten", "Start with Windows"));
+        let autostart = win::autostart();
+        let _ = AppendMenuW(m, MF_STRING | check(autostart != win::Autostart::Off), ID_AUTO, &label("Mit Windows starten", "Start with Windows"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, ID_QUIT, &label("Beenden", "Quit"));
 
@@ -524,7 +525,7 @@ fn tray_menu(hwnd: HWND) {
             ID_OPEN => show(),
             ID_SETTINGS => prefs::open(),
             ID_REBUILD => rebuild(),
-            ID_AUTO => win::set_autostart(!win::autostart()),
+            ID_AUTO => change_autostart(hwnd, if autostart == win::Autostart::Off { win::Autostart::Tray } else { win::Autostart::Off }),
             ID_QUIT => {
                 tray(NIM_DELETE);
                 let _ = DestroyWindow(hwnd);
@@ -545,6 +546,17 @@ fn tray_menu(hwnd: HWND) {
             }
         }
     }
+}
+
+fn change_autostart(hwnd: HWND, mode: win::Autostart) {
+    if let Err(error) = win::set_autostart(mode) {
+        let message = with(|s| s.tr("Could not change Windows startup.", "Die Autostart-Einstellung konnte nicht geändert werden."));
+        let text = HSTRING::from(format!("{message}\n\n{error}"));
+        unsafe {
+            let _ = MessageBoxW(Some(hwnd), &text, w!("Spotlite"), MB_OK | MB_ICONERROR);
+        }
+    }
+    prefs::invalidate();
 }
 
 fn show() {

@@ -38,7 +38,7 @@ enum Hit {
     Close,
     Minimize,
     Toggle(&'static str),
-    Autostart,
+    Autostart(win::Autostart),
     Set(&'static str, &'static str),
     Popup(&'static str),
     Slider { key: &'static str, min: i32, max: i32, x0: i32, x1: i32 },
@@ -288,7 +288,7 @@ struct Txt {
 
 enum Ctl {
     Toggle(&'static str, bool),
-    Autostart(bool),
+    Autostart(bool, win::Autostart),
     Segmented(&'static str, Vec<(&'static str, String)>, String),
     Popup(&'static str, String),
     Slider { key: &'static str, min: i32, max: i32, value: i32, unit: &'static str },
@@ -405,13 +405,17 @@ impl Ui<'_> {
         let box_at = |left: i32, width: i32, height: i32| RECT { left, top: (cy - height as f32 / 2.0) as i32, right: left + width, bottom: (cy + height as f32 / 2.0) as i32 };
         match ctl {
             Ctl::None => right,
-            Ctl::Toggle(_, on) | Ctl::Autostart(on) => {
+            Ctl::Toggle(_, on) | Ctl::Autostart(on, _) => {
                 let b = box_at(right - d(40), d(40), d(24));
                 self.rect(b, b.bottom - b.top, if *on { p.accent } else { blend(p.card, p.text, 0.22) });
                 let kx = if *on { b.right - d(12) } else { b.left + d(12) } as f32;
                 self.circle(kx, cy + 1.0, d(20) as f32, rgb(0, 0, 0), 0.18); // knob shadow
                 self.circle(kx, cy, d(20) as f32, rgb(255, 255, 255), 1.0);
-                let h = if let Ctl::Toggle(k, _) = ctl { Hit::Toggle(k) } else { Hit::Autostart };
+                let h = match ctl {
+                    Ctl::Toggle(k, _) => Hit::Toggle(k),
+                    Ctl::Autostart(_, mode) => Hit::Autostart(*mode),
+                    _ => unreachable!(),
+                };
                 self.hit(b, h);
                 b.left
             }
@@ -641,7 +645,6 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
             u.card(vec![
                 (tr("Keyboard shortcut", "Tastenkürzel"), Ctl::Hotkey(c.hotkey.clone(), m.hotkey_ok)),
                 (tr("Language", "Sprache"), Ctl::Segmented("language", seg(&LANGUAGES), c.language.clone())),
-                (tr("Start with Windows", "Mit Windows starten"), Ctl::Autostart(win::autostart())),
             ]);
             let note = if m.hotkey_ok {
                 tr("Click the shortcut and press the new combination. Esc cancels.", "Klicke auf das Tastenkürzel und drücke die neue Kombination. Esc bricht ab.")
@@ -649,6 +652,18 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
                 tr("This shortcut is taken by another program. Choose another one.", "Dieses Tastenkürzel ist von einem anderen Programm belegt. Wähle ein anderes.")
             };
             u.end(Some(note));
+            use win::Autostart::{Off, Search, Tray};
+            let startup = win::autostart();
+            let enabled = startup != Off;
+            let mut rows = vec![
+                (tr("Start with Windows", "Mit Windows starten"), Ctl::Autostart(enabled, if enabled { Off } else { Tray })),
+            ];
+            if enabled {
+                let open = startup == Search;
+                rows.push((tr("Open search at sign-in", "Suchleiste bei Anmeldung öffnen"), Ctl::Autostart(open, if open { Tray } else { Search })));
+            }
+            u.card(rows);
+            u.end(None);
             u.card(vec![
                 (tr("Web search", "Websuche"), Ctl::Popup("web_search", popup_label("web_search"))),
                 (tr("Calculator", "Taschenrechner"), Ctl::Toggle("calculator", c.calculator)),
@@ -873,7 +888,7 @@ fn on_click(hwnd: HWND, x: i32, y: i32) {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         },
         Hit::Toggle(key) => save(key, if flag_of(&cfg, key) { "false" } else { "true" }),
-        Hit::Autostart => win::set_autostart(!win::autostart()),
+        Hit::Autostart(mode) => change_autostart(hwnd, mode),
         Hit::Set(key, value) => save(key, value),
         Hit::Popup(key) => popup(hwnd, key, x, y),
         Hit::Slider { .. } => {
