@@ -30,6 +30,7 @@ const F_SMALL: usize = 1;
 const F_HEAD: usize = 2;
 const F_ICON: usize = 3;
 const F_GLYPH: usize = 4;
+const F_CAPTION: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
@@ -62,7 +63,7 @@ struct Prefs {
     field: Option<(&'static str, Input)>,
     recording: bool,
     backdrop: bool,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; 6],
 }
 
 thread_local! {
@@ -78,13 +79,13 @@ fn with_prefs<R>(f: impl FnOnce(&mut Prefs) -> R) -> Option<R> {
     PREFS.with(|p| p.borrow_mut().as_mut().map(f))
 }
 
-fn make_fonts(dpi: u32) -> [HFONT; 5] {
+fn make_fonts(dpi: u32) -> [HFONT; 6] {
     let f = |px: i32, weight: i32, face: &str| unsafe {
         CreateFontW(-sc(px, dpi), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &HSTRING::from(face))
     };
-    [f(14, 400, "Segoe UI"), f(12, 400, "Segoe UI"), f(15, 600, "Segoe UI"), f(13, 400, "Segoe Fluent Icons"), f(8, 400, "Segoe Fluent Icons")]
+    [f(14, 400, "Segoe UI"), f(12, 400, "Segoe UI"), f(15, 600, "Segoe UI"), f(13, 400, "Segoe Fluent Icons"), f(8, 400, "Segoe Fluent Icons"), f(10, 400, "Segoe Fluent Icons")]
 }
-fn delete_fonts(fonts: &[HFONT; 5]) {
+fn delete_fonts(fonts: &[HFONT; 6]) {
     for f in fonts {
         unsafe {
             let _ = DeleteObject((*f).into());
@@ -297,7 +298,7 @@ enum Ctl {
 struct Ui<'a> {
     dc: HDC,
     dpi: u32,
-    fonts: &'a [HFONT; 5],
+    fonts: &'a [HFONT; 6],
     pal: Pal,
     shapes: Vec<Shape>,
     texts: Vec<Txt>,
@@ -576,17 +577,22 @@ fn build(u: &mut Ui, m: &MainInfo, page: usize, w: i32, h: i32, scroll: i32) -> 
     u.rect(RECT { left: 0, top: 0, right: d(SIDEBAR), bottom: h }, 0, p.sidebar);
     u.rect(RECT { left: d(SIDEBAR), top: 0, right: d(SIDEBAR) + 1, bottom: h }, 0, blend(p.sidebar, p.text, 0.12));
 
-    // Traffic lights; symbols appear on hover like on a Mac.
-    let lights_hover = matches!(u.hover, Some(Hit::Close | Hit::Minimize));
-    for (i, (color, glyph, hit)) in [(0xFF5F57, "\u{E8BB}", Some(Hit::Close)), (0xFEBC2E, "\u{E921}", Some(Hit::Minimize)), (0, "", None)].into_iter().enumerate() {
-        let (cx, cy) = (d(20 + 6 + i as i32 * 20), d(TITLE / 2));
-        let fill = if color == 0 { blend(p.sidebar, p.text, 0.2) } else { hex(color) };
-        u.circle(cx as f32, cy as f32, d(12) as f32, fill, 1.0);
-        let r = RECT { left: cx - d(8), top: cy - d(8), right: cx + d(8), bottom: cy + d(8) };
+    // Windows 11 caption buttons: minimize, maximize (disabled, fixed size), close.
+    let (bw, bh) = (d(46), d(32));
+    for (i, glyph, hit) in [(2, "\u{E921}", Some(Hit::Minimize)), (1, "\u{E922}", None), (0, "\u{E8BB}", Some(Hit::Close))] {
+        let r = RECT { left: w - (i + 1) * bw, top: 0, right: w - i * bw, bottom: bh };
+        let hovered = hit.is_some() && u.hover == hit;
+        let close = hit == Some(Hit::Close);
+        if hovered {
+            u.rect(r, 0, if close { rgb(196, 43, 28) } else { blend(p.content, p.text, 0.08) });
+        }
+        let color = match (hit, hovered && close) {
+            (None, _) => blend(p.content, p.text, 0.35),
+            (_, true) => rgb(255, 255, 255),
+            _ => p.text,
+        };
+        u.text(F_CAPTION, color, glyph, r, DT_CENTER | DT_VCENTER);
         if let Some(hit) = hit {
-            if lights_hover {
-                u.text(F_GLYPH, rgb(90, 20, 10), glyph, RECT { left: cx - d(6), top: cy - d(6), right: cx + d(6), bottom: cy + d(6) }, DT_CENTER | DT_VCENTER);
-            }
             u.hit(r, hit);
         }
     }
